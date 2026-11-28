@@ -1,4 +1,4 @@
-"""Сборка черновых DOCX/PDF и контрольной копии без служебных блоков."""
+"""Сборка выпускных DOCX/PDF и контрольной копии без служебных блоков."""
 
 import argparse
 import os
@@ -8,19 +8,21 @@ import subprocess
 import tempfile
 
 from docx import Document
+from docx.enum.section import WD_SECTION_START
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT, WD_TAB_LEADER
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Mm, Pt, RGBColor
+from docx.styles import BabelFish
 import fitz
 
 SOURCES = Path(__file__).resolve().parents[1] / "текст"
 FILES = (
-    "00_титул.md", "01_введение.md", "02_глава1.md", "03_глава2.md",
+    "01_введение.md", "02_глава1.md", "03_глава2.md",
     "04_глава3.md", "05_глава4.md", "06_заключение.md", "07_литература.md",
 )
-STEM = "Математические_модели_процесса_бурения_черновик"
+STEM = "Математические_модели_процесса_бурения"
 TEXT_WIDTH = 170
 TABLE_WIDTHS = {
     1: (40, 65, 65),
@@ -51,9 +53,11 @@ def field(paragraph, part, value=None):
 
 def configure_style(doc, name, *, size=12, alignment=WD_ALIGN_PARAGRAPH.JUSTIFY,
                     indent=0, line=1.5, before=0, after=0, bold=False, keep=False):
-    if name not in doc.styles:
-        doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
-    style = doc.styles[name]
+    style_id = name.replace(" ", "")
+    style = next((item for item in doc.styles if item.style_id == style_id), None)
+    if style is None:
+        style = doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
+    style.name = BabelFish.ui2internal(name)
     style.base_style = doc.styles["Normal"] if name != "Normal" else None
     style.font.name = "Times New Roman"
     style.font.size = Pt(size)
@@ -86,12 +90,18 @@ def configure_style(doc, name, *, size=12, alignment=WD_ALIGN_PARAGRAPH.JUSTIFY,
 def set_styles(doc):
     for name in ("Normal", "Body Text", "First Paragraph"):
         configure_style(doc, name, indent=12.5)
-    for name in ("Heading 1", "Heading 2"):
-        configure_style(doc, name, alignment=WD_ALIGN_PARAGRAPH.LEFT, before=12,
-                        after=6, bold=True, keep=True)
-        doc.styles[name].paragraph_format.keep_together = True
+    for level in (1, 2):
+        style = configure_style(doc, f"Heading {level}", alignment=WD_ALIGN_PARAGRAPH.LEFT,
+                                before=12, after=6, bold=True, keep=True)
+        style.paragraph_format.keep_together = True
+        props = style._element.get_or_add_pPr()
+        outline = props.find(qn("w:outlineLvl"))
+        if outline is None:
+            outline = xml("w:outlineLvl")
+            props.append(outline)
+        outline.set(qn("w:val"), str(level - 1))
     center = WD_ALIGN_PARAGRAPH.CENTER
-    configure_style(doc, "Title Block", alignment=center)
+    configure_style(doc, "Title Block", size=14, alignment=center, line=1.15)
     configure_style(doc, "Contents Title", alignment=center, bold=True, after=12, keep=True)
     configure_style(doc, "TOC 1", alignment=WD_ALIGN_PARAGRAPH.LEFT, line=1.0)
     configure_style(doc, "TOC 2", alignment=WD_ALIGN_PARAGRAPH.LEFT, line=1.0)
@@ -108,13 +118,48 @@ def set_styles(doc):
     hyperlink.font.color.rgb = RGBColor(0, 0, 0)
 
 
+def add_title(doc, contents, section):
+    source = (SOURCES / "00_титул.md").read_text(encoding="utf-8")
+    lines = [line.strip() for line in source.splitlines() if line.strip()]
+    if len(lines) != 18 or lines[-1] != "Москва 2026":
+        raise ValueError("Состав титульного листа изменён")
+    # В образце под исполнителем четыре строки, из них три заняты полями.
+    lines.insert(13, "")
+    spaces = {1: 3, 2: 3, 4: 18, 5: 75, 6: 12, 7: 12, 8: 6,
+              9: 55, 10: 6, 11: 6, 12: 6, 13: 6, 14: 18, 17: 6, 18: 35}
+    for index, line in enumerate(lines):
+        paragraph = contents.insert_paragraph_before(style="Title Block")
+        fmt = paragraph.paragraph_format
+        fmt.space_before = Pt(spaces.get(index, 0))
+        if 9 <= index <= 17:
+            fmt.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            fmt.left_indent = Pt(240)
+            fmt.line_spacing = 1.25
+        if line:
+            run = paragraph.add_run(line.strip("*"))
+            run.bold = line.startswith("**")
+            run.font.size = Pt({0: 12, 1: 12, 2: 12, 3: 12, 5: 18, 8: 16}.get(index, 14))
+
+    title_section = paragraph._p.get_or_add_pPr()
+    title_section.append(section._sectPr.clone())
+    title = doc.sections[0]
+    title.start_type = WD_SECTION_START.NEW_PAGE
+    title.left_margin, title.right_margin = Mm(30), Mm(15)
+    title.header_distance = title.footer_distance = Mm(12.5)
+    section.start_type = WD_SECTION_START.NEW_PAGE
+
+
 def page_style(doc, control):
     section = doc.sections[0]
     section.page_width, section.page_height = Mm(210), Mm(297)
     (section.top_margin, section.bottom_margin, section.left_margin,
      section.right_margin) = (Mm(20), Mm(20), Mm(20), Mm(20))
     section.footer_distance = Mm(9)
-    section.different_first_page_header_footer = not control
+    section.different_first_page_header_footer = False
+    if not control:
+        contents = next(p for p in doc.paragraphs if p.style.name == "Contents Title")
+        add_title(doc, contents, section)
+        section.footer.is_linked_to_previous = False
     footer = section.footer.paragraphs[0]
     footer.style = "Footer"
     field(footer, "begin")
@@ -157,8 +202,9 @@ def layout_tables(doc):
             col.width = Mm(width)
         for index, row in enumerate(table.rows):
             props = row._tr.get_or_add_trPr()
-            props.append(xml("w:cantSplit"))
-            if index == 0:
+            if props.find(qn("w:cantSplit")) is None:
+                props.insert_element_before(xml("w:cantSplit"), "w:trHeight", "w:tblHeader")
+            if index == 0 and props.find(qn("w:tblHeader")) is None:
                 props.append(xml("w:tblHeader"))
             for column, (cell, width) in enumerate(zip(row.cells, widths)):
                 cell.width = Mm(width)
@@ -168,7 +214,7 @@ def layout_tables(doc):
                     paragraph.style = "Table Cell"
                     if number >= 3 and column > 0:
                         paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-                    paragraph.paragraph_format.keep_with_next = number in (1, 3) and index < len(table.rows) - 1
+                    paragraph.paragraph_format.keep_with_next = number in (1, 3, 4) and index < len(table.rows) - 1
                     if index == 0:
                         for run in paragraph.runs:
                             run.bold = True
@@ -187,8 +233,7 @@ def layout_tables(doc):
 def add_toc(doc, headings, pages):
     first = headings[0]
     first.paragraph_format.page_break_before = True
-    title = first.insert_paragraph_before("Содержание", "Contents Title")
-    title.paragraph_format.page_break_before = True
+    first.insert_paragraph_before("Содержание", "Contents Title")
     entries = []
     for index, heading in enumerate(headings):
         level = int(heading.style.name[-1])
@@ -218,35 +263,22 @@ def add_toc(doc, headings, pages):
 
 def layout_doc(doc, numbers, pages=None, control=False):
     set_styles(doc)
-    page_style(doc, control)
     number_equations(doc, numbers)
     layout_tables(doc)
     headings = [p for p in doc.paragraphs if p.style.name in ("Heading 1", "Heading 2")]
     if not control:
-        title = doc.paragraphs[:9]
-        if title[-1].text != "Москва, 2026":
-            raise ValueError("Состав титульного листа изменён")
-        for idx, paragraph in enumerate(title):
-            paragraph.style = "Title Block"
-            paragraph.paragraph_format.space_before = Pt({0: 12, 2: 100, 5: 95, 8: 115}.get(idx, 0))
-            if idx in (2, 4):
-                for run in paragraph.runs:
-                    run.bold = True
-                    run.font.size = Pt(14)
-            if 5 <= idx <= 7:
-                paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-                paragraph.paragraph_format.left_indent = Mm(78)
         headings[-1].paragraph_format.page_break_before = True
         all_paragraphs = doc.paragraphs
         bibliography = next(i for i, p in enumerate(all_paragraphs) if p._p is headings[-1]._p)
         for paragraph in all_paragraphs[bibliography + 1:]:
             paragraph.style = "Bibliography Entry"
         add_toc(doc, headings, pages or [3] * len(headings))
+    page_style(doc, control)
     return [heading.text for heading in headings]
 
 
 def extract_markdown(control):
-    selected = FILES[1:-1] if control else FILES
+    selected = FILES[:-1] if control else FILES
     sections = [(SOURCES / file).read_text(encoding="utf-8") for file in selected]
     markdown = "\n\n".join(sections)
     numbers = [int(number) for number in re.findall(r"\\tag\{(\d+)\}", markdown)]
@@ -285,7 +317,7 @@ def convert(office, profile, source, output):
 def assemble(args):
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="texbur-stage4-") as temp:
+    with tempfile.TemporaryDirectory(prefix="texbur-release-") as temp:
         scratch = Path(temp)
         markdown, numbers = extract_markdown(args.control)
         draft = scratch / "source.docx"

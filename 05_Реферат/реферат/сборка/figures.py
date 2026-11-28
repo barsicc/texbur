@@ -164,6 +164,9 @@ def case_figures():
     cost.set_size_inches(170 / 25.4, 100 / 25.4)
     ax = cost.axes[0]
     ax.set_title("")
+    for line in ax.lines:
+        if line.get_label() == "Точная граница (4.10)":
+            line.set_label("Граница по (25)")
     for annotation in list(ax.texts):
         annotation.remove()
     ax.legend(loc="upper right", facecolor="white", edgecolor="#cbd0d5",
